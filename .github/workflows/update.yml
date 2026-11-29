@@ -1,0 +1,34 @@
+name: Update Minsky Fragility Index
+
+on:
+  schedule:
+    - cron: "0 14 * * 1"   # every Monday 14:00 UTC
+  workflow_dispatch:        # manual "Run workflow" button
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install packages
+        run: pip install pandas numpy matplotlib yfinance
+
+      - name: Build chart
+        run: |
+          mkdir -p docs
+          python minsky_fragility_index_fixed.py --lang en --out docs/mfi.png --csv docs/mfi.csv
+
+      - name: Commit if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/mfi.png docs/mfi.csv
+          git diff --cached --quiet || (git commit -m "Update MFI" && git push)
