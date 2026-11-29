@@ -177,16 +177,36 @@ def fetch_shiller(refresh: bool = False) -> pd.DataFrame:
 
 
 def fetch_prices(start: str = "1985-01-01") -> pd.DataFrame | None:
-    """S&P 500(^GSPC), 나스닥100(^NDX) 월말 종가. yfinance 필요."""
+    """S&P 500(^GSPC), 나스닥100(^NDX) 월말 종가. yfinance 필요. 티커별로 따로, 재시도하며 받는다."""
     try:
         import yfinance as yf
-        df = yf.download(["^GSPC", "^NDX"], start=start, interval="1d", auto_adjust=False,
-                         progress=False)["Close"]
-        df = df.rename(columns={"^GSPC": "spx", "^NDX": "ndx"})
-        return df.resample("MS").last().dropna(how="all")
     except Exception as e:  # noqa: BLE001
-        warnings.warn(f"yfinance 실패: {e} -> S&P는 Shiller 월평균으로 대체, 나스닥100은 표시 불가")
+        warnings.warn(f"yfinance 불러오기 실패: {e}")
         return None
+    try:
+        yf.set_tz_cache_location("/tmp/yf_cache_mfi")  # 캐시 DB 잠금(database is locked) 방지
+    except Exception:  # noqa: BLE001
+        pass
+    frames = {}
+    for ticker, name in (("^GSPC", "spx"), ("^NDX", "ndx")):
+        for attempt in range(3):
+            try:
+                d = yf.download(ticker, start=start, interval="1d", auto_adjust=False,
+                                progress=False, threads=False)["Close"]
+                if isinstance(d, pd.DataFrame):
+                    d = d.iloc[:, 0]
+                d = d.dropna()
+                if len(d) > 100:
+                    frames[name] = d
+                    break
+            except Exception as e:  # noqa: BLE001
+                warnings.warn(f"{ticker} 다운로드 실패({attempt + 1}/3): {e}")
+            time.sleep(3 * (attempt + 1))
+    if not frames:
+        warnings.warn("yfinance 실패 -> S&P는 Shiller 월평균으로 대체, 나스닥100은 표시 불가")
+        return None
+    df = pd.DataFrame(frames)
+    return df.resample("MS").last().dropna(how="all")
 
 
 def fetch_margin(path: str | None) -> pd.Series | None:
@@ -447,7 +467,8 @@ def plot(out: pd.DataFrame, prices: pd.DataFrame, sh: pd.DataFrame, path: str, l
     if "ndx" in prices:
         ndx = prices["ndx"].dropna()
         ndx = ndx.loc[ndx.index >= t0]
-        axr.plot(ndx.index, ndx / ndx.iloc[0] * 100, color="#dd6b20", lw=1.3, label=L["ndx"])
+        if len(ndx) > 0:  # 나스닥 데이터가 없으면 선만 생략(차트 전체가 실패하지 않게)
+            axr.plot(ndx.index, ndx / ndx.iloc[0] * 100, color="#dd6b20", lw=1.3, label=L["ndx"])
     axr.set_yscale("log")
     axr.set_ylabel("Price index (log)")
 
