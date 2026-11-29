@@ -376,6 +376,12 @@ def build_index(start: str, end: str, margin_csv: str | None, refresh: bool,
             m[key] = to_monthly(s, PUB_LAG_MONTHS.get(key, 0), end=idx[-1]).reindex(idx)
     sh = fetch_shiller(refresh)
     prices = fetch_prices()
+    has_ndx = prices is not None and "ndx" in prices.columns and prices["ndx"].dropna().shape[0] >= 120
+    if not has_ndx and not os.environ.get("ALLOW_NO_NDX"):
+        # 나스닥100이 없으면 ③ 자산가격 과열의 계산 항목이 달라져 점수가 몇 포인트 바뀐다.
+        # 자동 실행에서는 정의가 다른 숫자를 게시하지 않도록 중단(기존 결과물 유지).
+        sys.exit("오류: 나스닥100 데이터를 받지 못했습니다. 점수 정의가 달라지므로 이번 실행은 게시하지 않습니다. "
+                 "(로컬에서 그래도 실행하려면 환경변수 ALLOW_NO_NDX=1)")
     if prices is None:
         prices = pd.DataFrame({"spx": sh["price"]})
     margin = fetch_margin(margin_csv)
