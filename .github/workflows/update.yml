@@ -31,7 +31,7 @@ jobs:
           FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
         run: |
           mkdir -p docs
-          python minsky_fragility_index_v5.py --lang en --out docs/mfi.png --csv docs/mfi.csv
+          python mfi_chart.py --lang en --out docs/mfi.png --csv docs/mfi.csv
 
       - name: Commit if changed
         run: |
