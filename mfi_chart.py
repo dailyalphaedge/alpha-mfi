@@ -184,75 +184,89 @@ def _read_excel_sheets(raw: bytes) -> dict:
     raise RuntimeError("엑셀 읽기 실패")
 
 
-def _parse_shiller_xls(raw: bytes) -> pd.DataFrame | None:
-    """Shiller ie_data 시트에서 월별 price(P), earnings(E), CAPE를 뽑는다. 못 찾으면 None."""
-    sheets = _read_excel_sheets(raw)
-    for _, sh in sheets.items():
-        head = sh.iloc[:30]
-        pos = None
-        for r in range(len(head)):
-            for c in range(min(head.shape[1], 40)):
-                v = head.iat[r, c]
-                if isinstance(v, str) and v.strip().upper() == "CAPE":
-                    pos = (r, c)
-                    break
-            if pos:
-                break
-        if not pos:
+def _col_values(sh: pd.DataFrame, rows: list, c: int) -> pd.Series:
+    vals = pd.to_numeric(sh.iloc[[r for r, _ in rows], c], errors="coerce").to_numpy()
+    return pd.Series(vals, index=[d for _, d in rows]).groupby(level=0).last().sort_index()
+
+
+def _best_column(sh, rows, ref: pd.Series, tol: float, skip: set):
+    """엑셀의 각 열을 기존 미러의 같은 지표와 비교해, 가장 비슷한 열을 고른다(열 위치/머리글에 의존하지 않음)."""
+    best = (None, np.inf)
+    for c in range(1, min(sh.shape[1], 40)):
+        if c in skip:
             continue
-        hr, cape_c = pos
-        # 같은 시트에서 열 이름이 P / E 인 열 찾기(헤더 행 기준). 없으면 Shiller 표준 위치(B열=P, D열=E).
-        names = {str(sh.iat[hr, c]).strip().upper(): c for c in range(min(sh.shape[1], 40)) if pd.notna(sh.iat[hr, c])}
-        p_c, e_c = names.get("P", 1), names.get("E", 3)
+        v = _col_values(sh, rows, c)
+        both = pd.concat([v, ref], axis=1, keys=["new", "old"]).dropna().loc["2000":"2023-06"]
+        both = both[(both["old"] != 0)]
+        if len(both) < 60:
+            continue
+        rel = float((both["new"] / both["old"] - 1).abs().median())
+        if rel < best[1]:
+            best = (c, rel)
+    return best if best[1] < tol else (None, best[1])
+
+
+def _parse_shiller_xls(raw: bytes, ref: pd.DataFrame | None):
+    """Shiller ie_data 엑셀 -> (월별 price/earnings/cape, 진단 문자열). 못 읽으면 (None, 진단)."""
+    sheets = _read_excel_sheets(raw)
+    diag = []
+    for name, sh in sheets.items():
         rows = []
-        for r in range(hr + 1, len(sh)):
+        for r in range(len(sh)):
             d = pd.to_numeric(sh.iat[r, 0], errors="coerce")
             if pd.isna(d):
                 continue
             year = int(d + 1e-6)
             month = int(round((d - year) * 100))   # 2026.1 -> 10월, 2026.01 -> 1월
-            if not (1871 <= year <= 2100 and 1 <= month <= 12):
-                continue
-            rows.append((pd.Timestamp(year, month, 1),
-                         pd.to_numeric(sh.iat[r, p_c], errors="coerce"),
-                         pd.to_numeric(sh.iat[r, e_c], errors="coerce"),
-                         pd.to_numeric(sh.iat[r, cape_c], errors="coerce")))
+            if 1871 <= year <= 2100 and 1 <= month <= 12:
+                rows.append((r, pd.Timestamp(year, month, 1)))
+        diag.append(f"sheet '{name}': shape={sh.shape}, date rows={len(rows)}")
         if len(rows) < 1500:
             continue
-        df = pd.DataFrame(rows, columns=["Date", "price", "earnings", "cape"]).drop_duplicates("Date").set_index("Date").sort_index()
-        return df
-    return None
+        if ref is None:
+            diag.append("기준(미러) 데이터가 없어 열을 검증할 수 없음")
+            return None, "; ".join(diag)
+        cols, rels = {}, {}
+        used = set()
+        for key, tol in (("cape", 0.03), ("price", 0.02), ("earnings", 0.03)):
+            c, rel = _best_column(sh, rows, ref[key], tol, used)
+            rels[key] = round(rel, 4) if np.isfinite(rel) else None
+            if c is not None:
+                cols[key] = c
+                used.add(c)
+        diag.append(f"matched columns={cols}, median diff vs mirror={rels}")
+        if "cape" not in cols or "price" not in cols:
+            return None, "; ".join(diag)
+        df = pd.DataFrame({k: _col_values(sh, rows, c) for k, c in cols.items()})
+        for k in ("price", "earnings", "cape"):
+            if k not in df:
+                df[k] = np.nan
+        df["cape"] = df["cape"].where((df["cape"] > 3) & (df["cape"] < 80))
+        df["price"] = df["price"].where(df["price"] > 0)
+        df["earnings"] = df["earnings"].where(df["earnings"] > 0)
+        lv = df["cape"].last_valid_index()
+        diag.append(f"rows={len(df)}, cape valid={int(df['cape'].notna().sum())}, "
+                    f"last cape month={lv:%Y-%m}" if lv is not None else f"rows={len(df)}, cape valid=0")
+        return (df[["price", "earnings", "cape"]], "; ".join(diag)) if lv is not None else (None, "; ".join(diag))
+    return None, "; ".join(diag) or "시트를 찾지 못함"
 
 
-def fetch_shiller_official(refresh: bool = False, ref: pd.Series | None = None) -> pd.DataFrame | None:
-    """Shiller 본인 엑셀. 구조/값이 이상하면(기존 미러와 겹치는 구간이 크게 다르면) 쓰지 않고 None."""
+def fetch_shiller_official(refresh: bool = False, ref: pd.DataFrame | None = None) -> pd.DataFrame | None:
+    """Shiller 본인 엑셀. 기존 미러와 값이 맞는 열을 찾았을 때만 사용하고, 진단 내용을 로그로 남긴다."""
     for url in SHILLER_XLS_URLS:
         try:
             raw = _cached("shiller_ie_data.xls", url, refresh, max_age_days=7)
-            df = _parse_shiller_xls(raw)
-            if df is None:
-                warnings.warn(f"Shiller 엑셀 구조를 인식하지 못했습니다: {url}")
-                continue
-            cape = df["cape"].where((df["cape"] > 3) & (df["cape"] < 80))
-            if cape.dropna().empty or (df["price"] <= 0).any():
-                warnings.warn("Shiller 엑셀 값이 비정상이라 사용하지 않습니다.")
-                continue
-            if ref is not None:   # 기존 미러와 겹치는 구간 검증(열을 잘못 읽었는지 확인)
-                both = pd.concat([cape, ref], axis=1, keys=["new", "old"]).dropna().loc["2005":"2023-06"]
-                if len(both) >= 36:
-                    rel = (both["new"] / both["old"] - 1).abs().median()
-                    if rel > 0.05:
-                        warnings.warn(f"Shiller 엑셀 CAPE가 기존 데이터와 {rel:.0%} 다릅니다. 사용하지 않습니다.")
-                        continue
-            df = df.assign(cape=cape)
-            return df
+            df, diag = _parse_shiller_xls(raw, ref)
+            print(f"Shiller 엑셀 진단 ({url}, {len(raw) / 1024:.0f} KB): {diag}")
+            if df is not None:
+                return df
         except Exception as e:  # noqa: BLE001
-            warnings.warn(f"Shiller 엑셀 다운로드/해석 실패({url}): {e}")
+            print(f"Shiller 엑셀 다운로드/해석 실패({url}): {e}")
     return None
 
 
 def fetch_shiller(refresh: bool = False) -> pd.DataFrame:
-    """Shiller 데이터: 우선 Shiller 본인 엑셀, 실패하면 GitHub 미러(2023-09 이후 CAPE 없음)."""
+    """Shiller 데이터: GitHub 미러를 기본으로 쓰고, 미러에 빈 곳이 있으면 검증된 Shiller 엑셀로 채운다."""
     global CAPE_SOURCE
     raw = _cached("shiller_sp500.csv", SHILLER_CSV, refresh, max_age_days=7)
     df = pd.read_csv(io.BytesIO(raw), parse_dates=["Date"]).set_index("Date")
@@ -261,14 +275,16 @@ def fetch_shiller(refresh: bool = False) -> pd.DataFrame:
     for c in ("earnings", "cape"):  # 미발표 구간은 0으로 채워져 있음 -> NaN 처리
         df.loc[df[c] <= 0, c] = np.nan
     df = df[["price", "earnings", "cape"]]
-    official = fetch_shiller_official(refresh, ref=df["cape"])
     mirror_last = df["cape"].last_valid_index()
-    if official is not None and official["cape"].last_valid_index() is not None \
-            and (mirror_last is None or official["cape"].last_valid_index() > mirror_last):
-        df = official[["price", "earnings", "cape"]].combine_first(df)   # 공식 값 우선, 빈 곳만 미러로
-        CAPE_SOURCE = f"Shiller ie_data.xls (through {official['cape'].last_valid_index():%Y-%m})"
-    else:
-        CAPE_SOURCE = f"GitHub mirror (through {mirror_last:%Y-%m})" if mirror_last is not None else "none"
+    official = fetch_shiller_official(refresh, ref=df)
+    CAPE_SOURCE = f"GitHub mirror (through {mirror_last:%Y-%m})" if mirror_last is not None else "none"
+    if official is not None:
+        filled = df.combine_first(official[["price", "earnings", "cape"]])   # 미러 값 우선, 빈 곳만 엑셀로 채움
+        added = int(filled["cape"].notna().sum() - df["cape"].notna().sum())
+        added_e = int(filled["earnings"].notna().sum() - df["earnings"].notna().sum())
+        if added > 0 or added_e > 0:
+            df = filled
+            CAPE_SOURCE = f"Shiller ie_data.xls gap-fill (through {df['cape'].last_valid_index():%Y-%m})"
     print("CAPE 출처:", CAPE_SOURCE)
     return df
 
@@ -497,6 +513,9 @@ def build_index(start: str, end: str, margin_csv: str | None, refresh: bool,
 
     out = comps.copy()
     out["MFI"] = mfi
+    px = prices["spx"].dropna() if "spx" in prices else pd.Series(dtype=float)
+    if len(px):   # 아직 거래 데이터가 없는 새 달(예: 서버의 UTC 날짜만 넘어간 경우)은 결과에서 뺀다
+        out = out.loc[: px.index.max()]
     out = out.loc[pd.Timestamp(start):]
     cov = comps.loc[pd.Timestamp(start):].notna().mean().round(2).to_dict()
     print("영역별 데이터 커버리지:", cov)
