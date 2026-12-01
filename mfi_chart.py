@@ -24,6 +24,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.request
@@ -60,6 +61,11 @@ PUB_LAG_MONTHS = {"gdp": 1, "corp_debt": 3, "hh_debt": 3, "fin_debt": 3, "profit
 
 FRED_CSV = "https://fred.stlouisfed.org/graph/fredgraph.csv?id={id}"
 SHILLER_CSV = "https://raw.githubusercontent.com/datasets/s-and-p-500/main/data/data.csv"
+# Shiller 본인 파일(매월 갱신). 위 GitHub 미러는 2023-09 이후 CAPE가 비어 있어 이 파일을 우선 사용한다.
+SHILLER_XLS_URLS = [
+    "http://www.econ.yale.edu/~shiller/data/ie_data.xls",
+    "https://www.econ.yale.edu/~shiller/data/ie_data.xls",
+]
 CACHE = Path(".mfi_cache")
 
 CRISES = [  # (시작, 끝, 이름) - 음영 표시용, 지수 계산에는 쓰이지 않음
@@ -125,6 +131,7 @@ def _cached(name: str, url: str, refresh: bool = False, max_age_days: float = 1.
 
 _FRED_FAILS = 0
 CAPE_EST_FROM = None   # 공식 CAPE가 끝난 달(이후는 추정)
+CAPE_SOURCE = "GitHub mirror"  # CAPE 출처(로그/차트 표기용)
 MARGIN_USED = False    # FINRA 마진 부채 사용 여부
 SPREAD_SRC = None      # ④ 영역 스프레드 출처
 
@@ -165,15 +172,105 @@ def fetch_fred(key: str, refresh: bool = False) -> pd.Series | None:
     return None
 
 
+def _read_excel_sheets(raw: bytes) -> dict:
+    """엑셀(.xls/.xlsx) 전체 시트를 헤더 없이 읽는다. .xls용 xlrd가 없으면 한 번 설치를 시도한다."""
+    for attempt in range(2):
+        try:
+            return pd.read_excel(io.BytesIO(raw), sheet_name=None, header=None)
+        except ImportError:
+            if attempt:
+                raise
+            subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "xlrd"], check=True)
+    raise RuntimeError("엑셀 읽기 실패")
+
+
+def _parse_shiller_xls(raw: bytes) -> pd.DataFrame | None:
+    """Shiller ie_data 시트에서 월별 price(P), earnings(E), CAPE를 뽑는다. 못 찾으면 None."""
+    sheets = _read_excel_sheets(raw)
+    for _, sh in sheets.items():
+        head = sh.iloc[:30]
+        pos = None
+        for r in range(len(head)):
+            for c in range(min(head.shape[1], 40)):
+                v = head.iat[r, c]
+                if isinstance(v, str) and v.strip().upper() == "CAPE":
+                    pos = (r, c)
+                    break
+            if pos:
+                break
+        if not pos:
+            continue
+        hr, cape_c = pos
+        # 같은 시트에서 열 이름이 P / E 인 열 찾기(헤더 행 기준). 없으면 Shiller 표준 위치(B열=P, D열=E).
+        names = {str(sh.iat[hr, c]).strip().upper(): c for c in range(min(sh.shape[1], 40)) if pd.notna(sh.iat[hr, c])}
+        p_c, e_c = names.get("P", 1), names.get("E", 3)
+        rows = []
+        for r in range(hr + 1, len(sh)):
+            d = pd.to_numeric(sh.iat[r, 0], errors="coerce")
+            if pd.isna(d):
+                continue
+            year = int(d + 1e-6)
+            month = int(round((d - year) * 100))   # 2026.1 -> 10월, 2026.01 -> 1월
+            if not (1871 <= year <= 2100 and 1 <= month <= 12):
+                continue
+            rows.append((pd.Timestamp(year, month, 1),
+                         pd.to_numeric(sh.iat[r, p_c], errors="coerce"),
+                         pd.to_numeric(sh.iat[r, e_c], errors="coerce"),
+                         pd.to_numeric(sh.iat[r, cape_c], errors="coerce")))
+        if len(rows) < 1500:
+            continue
+        df = pd.DataFrame(rows, columns=["Date", "price", "earnings", "cape"]).drop_duplicates("Date").set_index("Date").sort_index()
+        return df
+    return None
+
+
+def fetch_shiller_official(refresh: bool = False, ref: pd.Series | None = None) -> pd.DataFrame | None:
+    """Shiller 본인 엑셀. 구조/값이 이상하면(기존 미러와 겹치는 구간이 크게 다르면) 쓰지 않고 None."""
+    for url in SHILLER_XLS_URLS:
+        try:
+            raw = _cached("shiller_ie_data.xls", url, refresh, max_age_days=7)
+            df = _parse_shiller_xls(raw)
+            if df is None:
+                warnings.warn(f"Shiller 엑셀 구조를 인식하지 못했습니다: {url}")
+                continue
+            cape = df["cape"].where((df["cape"] > 3) & (df["cape"] < 80))
+            if cape.dropna().empty or (df["price"] <= 0).any():
+                warnings.warn("Shiller 엑셀 값이 비정상이라 사용하지 않습니다.")
+                continue
+            if ref is not None:   # 기존 미러와 겹치는 구간 검증(열을 잘못 읽었는지 확인)
+                both = pd.concat([cape, ref], axis=1, keys=["new", "old"]).dropna().loc["2005":"2023-06"]
+                if len(both) >= 36:
+                    rel = (both["new"] / both["old"] - 1).abs().median()
+                    if rel > 0.05:
+                        warnings.warn(f"Shiller 엑셀 CAPE가 기존 데이터와 {rel:.0%} 다릅니다. 사용하지 않습니다.")
+                        continue
+            df = df.assign(cape=cape)
+            return df
+        except Exception as e:  # noqa: BLE001
+            warnings.warn(f"Shiller 엑셀 다운로드/해석 실패({url}): {e}")
+    return None
+
+
 def fetch_shiller(refresh: bool = False) -> pd.DataFrame:
-    """Shiller 데이터(GitHub datasets/s-and-p-500 미러): S&P500, Earnings, PE10(CAPE)."""
+    """Shiller 데이터: 우선 Shiller 본인 엑셀, 실패하면 GitHub 미러(2023-09 이후 CAPE 없음)."""
+    global CAPE_SOURCE
     raw = _cached("shiller_sp500.csv", SHILLER_CSV, refresh, max_age_days=7)
     df = pd.read_csv(io.BytesIO(raw), parse_dates=["Date"]).set_index("Date")
     df.index = df.index.to_period("M").to_timestamp()
     df = df.rename(columns={"SP500": "price", "Earnings": "earnings", "PE10": "cape"})
     for c in ("earnings", "cape"):  # 미발표 구간은 0으로 채워져 있음 -> NaN 처리
         df.loc[df[c] <= 0, c] = np.nan
-    return df[["price", "earnings", "cape"]]
+    df = df[["price", "earnings", "cape"]]
+    official = fetch_shiller_official(refresh, ref=df["cape"])
+    mirror_last = df["cape"].last_valid_index()
+    if official is not None and official["cape"].last_valid_index() is not None \
+            and (mirror_last is None or official["cape"].last_valid_index() > mirror_last):
+        df = official[["price", "earnings", "cape"]].combine_first(df)   # 공식 값 우선, 빈 곳만 미러로
+        CAPE_SOURCE = f"Shiller ie_data.xls (through {official['cape'].last_valid_index():%Y-%m})"
+    else:
+        CAPE_SOURCE = f"GitHub mirror (through {mirror_last:%Y-%m})" if mirror_last is not None else "none"
+    print("CAPE 출처:", CAPE_SOURCE)
+    return df
 
 
 def fetch_prices(start: str = "1985-01-01") -> pd.DataFrame | None:
@@ -510,8 +607,10 @@ def plot(out: pd.DataFrame, prices: pd.DataFrame, sh: pd.DataFrame, path: str, l
     zone_cols = ["credit", "leverage", "valuation", "liquidity", "speculative"]
     missing = [L[c] for c in zone_cols if pd.isna(out.loc[last_dt, c])]
     notes = []
-    if CAPE_EST_FROM is not None:
+    if CAPE_EST_FROM is not None and (last_dt.year - CAPE_EST_FROM.year) * 12 + (last_dt.month - CAPE_EST_FROM.month) > 2:
         notes.append(f"CAPE after {CAPE_EST_FROM:%b %Y} is a price-scaled estimate")
+    if CAPE_SOURCE.startswith("Shiller"):
+        notes.append(f"CAPE from {CAPE_SOURCE.replace('Shiller ie_data.xls', 'Shiller data').replace('through', 'through')}")
     if SPREAD_SRC:
         notes.append(f"zone 4 credit spread = {SPREAD_SRC}")
     if not MARGIN_USED:
